@@ -494,3 +494,310 @@ namespace ns3 {
 
 }
 ```
+
+```
+bool QbbNetDevice::Send(Ptr<Packet> packet, const Address &dest, uint16_t protocolNumber)
+{
+	NS_LOG_FUNCTION (this << packet << dest << protocolNumber);
+	NS_LOG_LOGIC ("p=" << packet << ", dest=" << &dest);
+	NS_LOG_LOGIC ("UID is " << packet->GetUid ());
+
+	if (IsLinkUp () == false)
+	{
+		m_macTxDropTrace (packet);
+		return false;
+	}
+	AddHeader (packet, protocolNumber);
+	m_macTxTrace (packet);
+	m_queue->Enqueue (packet, m_rdmaEQ->tcpip_q_idx);
+	DequeueAndTransmit();
+	return true;
+}
+
+bool QbbNetDevice::SwitchSend (uint32_t qIndex, Ptr<Packet> packet, CustomHeader &ch) {
+	m_macTxTrace(packet);
+	m_traceEnqueue(packet, qIndex);
+	m_queue->Enqueue(packet, qIndex);
+	DequeueAndTransmit();
+	return true;
+}
+
+void QbbNetDevice::SendPfc(uint32_t qIndex, uint32_t type) {
+	Ptr<Packet> p = Create<Packet>(0);
+	PauseHeader pauseh((type == 0 ? m_pausetime : 0), m_queue->GetNBytes(qIndex), qIndex);
+	p->AddHeader(pauseh);
+	Ipv4Header ipv4h;  // Prepare IPv4 header
+	ipv4h.SetProtocol(0xFE);
+	ipv4h.SetSource(m_node->GetObject<Ipv4>()->GetAddress(m_ifIndex, 0).GetLocal());
+	ipv4h.SetDestination(Ipv4Address("255.255.255.255"));
+	ipv4h.SetPayloadSize(p->GetSize());
+	ipv4h.SetTtl(1);
+	ipv4h.SetIdentification(UniformVariable(0, 65536).GetValue());
+	p->AddHeader(ipv4h);
+	AddHeader(p, 0x800);
+	CustomHeader ch(CustomHeader::L2_Header | CustomHeader::L3_Header | CustomHeader::L4_Header);
+	p->PeekHeader(ch);
+	m_tracePfc(type+2); // 2 indicates PFC PAUSE sent.3 indicates RESUME sent
+	SwitchSend(0, p, ch);
+}
+void
+QbbNetDevice::Receive(Ptr<Packet> packet)
+{
+// std::cout << "receive" << std::endl;
+	NS_LOG_FUNCTION(this << packet);
+	if (!m_linkUp) {
+		m_traceDrop(packet, 0);
+		return;
+	}
+
+	if (m_receiveErrorModel && m_receiveErrorModel->IsCorrupt(packet))
+	{
+		//
+		// If we have an error model and it indicates that it is time to lose a
+		// corrupted packet, don't forward this packet up, let it go.
+		//
+		m_phyRxDropTrace(packet);
+		return;
+	}
+
+	m_macRxTrace(packet);
+
+	CustomHeader ch(CustomHeader::L2_Header | CustomHeader::L3_Header | CustomHeader::L4_Header);
+	ch.getInt = 1; // parse INT header
+	packet->PeekHeader(ch);
+	if (ch.l3Prot == 0xFE) { // PFC
+		if (!m_qbbEnabled) return;
+		unsigned qIndex = ch.pfc.qIndex;
+		if (ch.pfc.time > 0) {
+			m_tracePfc(1);
+			m_paused[qIndex] = true;
+		} else {
+			m_tracePfc(0);
+			Resume(qIndex);
+		}
+	} else { // non-PFC packets (data, ACK, NACK, CNP...)
+		if (m_node->GetNodeType() > 0) { // switch
+			packet->AddPacketTag(InterfaceTag(m_ifIndex));
+			m_node->SwitchReceiveFromDevice(this, packet, ch);
+		} else { // NIC
+			int ret;
+			Ptr<Packet> cp = packet->Copy();
+			PppHeader ph; cp->RemoveHeader(ph);
+			Ipv4Header ih;
+			cp->RemoveHeader(ih);
+			if (ih.GetProtocol() == 0x06) {
+				m_snifferTrace (packet);
+				m_promiscSnifferTrace (packet);
+				m_phyRxEndTrace (packet);
+				Ptr<Packet> originalPacket = packet->Copy ();
+				uint16_t prot = 0;
+				ProcessHeader (packet, prot);
+
+				if (!m_promiscCallback.IsNull ())
+				{
+					m_macPromiscRxTrace (originalPacket);
+					m_promiscCallback (this, packet, prot, GetRemote (), GetAddress (), NetDevice::PACKET_HOST);
+				}
+				m_macRxTrace (originalPacket);
+				m_rxCallback (this, packet, prot, GetRemote ());
+			}
+			else {
+				// send to RdmaHw
+				ret = m_rdmaReceiveCb(packet, ch);
+			}
+			// TODO we may based on the ret do something
+		}
+	}
+	return;
+}
+void
+QbbNetDevice::DequeueAndTransmit(void)
+{
+	// std::cout << "dequeue " << std::endl;
+	NS_LOG_FUNCTION(this);
+	if (!m_linkUp) return; // if link is down, return
+	if (m_txMachineState == BUSY) return;	// Quit if channel busy
+	Ptr<Packet> p;
+	if (m_node->GetNodeType() == 0) {
+		int qIndex = m_rdmaEQ->GetNextQindex(m_paused);
+		// std::cout << "qIndex " << qIndex << std::endl;
+		if (qIndex != -1024) {
+			if (qIndex == -1) { // high prio
+				p = m_rdmaEQ->DequeueQindex(qIndex);
+				m_traceDequeue(p, 0);
+				TransmitStart(p);
+				numTxBytes += p->GetSize();
+				totalBytesSent += p->GetSize();
+				return;
+			}
+			else if (qIndex == -2) {
+				Ptr<Packet> p = m_queue->DequeueRR (m_paused);
+				if (p == 0)
+				{
+					NS_LOG_LOGIC ("No pending packets in device queue after tx complete");
+					return;
+				}
+
+				// //
+				// // Got another packet off of the queue, so start the transmit process again.
+				// //
+				m_snifferTrace (p);
+				m_promiscSnifferTrace (p);
+				TransmitStart (p);
+				totalBytesSent += p->GetSize();
+				return;
+			}
+			// a qp dequeue a packet
+			Ptr<RdmaQueuePair> lastQp = m_rdmaEQ->GetQp(qIndex);
+			p = m_rdmaEQ->DequeueQindex(qIndex);
+			// if (p==NULL)
+			// std::cout << "p is null" << std::endl;
+
+			// transmit
+			m_traceQpDequeue(p, lastQp);
+			TransmitStart(p);
+
+			// update for the next avail time
+			m_rdmaPktSent(lastQp, p, m_tInterframeGap);
+			totalBytesSent += p->GetSize();
+		} else { // no packet to send
+			NS_LOG_INFO("PAUSE prohibits send at node " << m_node->GetId());
+			Time t = Simulator::GetMaximumSimulationTime();
+			for (uint32_t i = 0; i < m_rdmaEQ->GetFlowCount(); i++) {
+				Ptr<RdmaQueuePair> qp = m_rdmaEQ->GetQp(i);
+				if (qp->GetBytesLeft() == 0)
+					continue;
+				t = Min(qp->m_nextAvail, t);
+			}
+			if (m_nextSend.IsExpired() && t < Simulator::GetMaximumSimulationTime() && t > Simulator::Now()) {
+				m_nextSend = Simulator::Schedule(t - Simulator::Now(), &QbbNetDevice::DequeueAndTransmit, this);
+			}
+		}
+		return;
+	}
+	else {  //switch, doesn't care about qcn, just send
+		p = m_queue->DequeueRR(m_paused);		//this is round-robin
+		if (p != 0) {
+			m_snifferTrace(p);
+			m_promiscSnifferTrace(p);
+			Ipv4Header h;
+			Ptr<Packet> packet = p->Copy();
+			uint16_t protocol = 0;
+			ProcessHeader(packet, protocol);
+			packet->RemoveHeader(h);
+			InterfaceTag t;
+			uint32_t qIndex = m_queue->GetLastQueue();
+			if (qIndex == 0) { //this is a pause or cnp, send it immediately!
+				m_node->SwitchNotifyDequeue(m_ifIndex, qIndex, p);
+				p->RemovePacketTag(t);
+			} else {
+				m_node->SwitchNotifyDequeue(m_ifIndex, qIndex, p);
+				p->RemovePacketTag(t);
+			}
+			m_traceDequeue(p, qIndex);
+			TransmitStart(p);
+			numTxBytes += p->GetSize();
+			totalBytesSent += p->GetSize();
+			return;
+		} else { //No queue can deliver any packet
+			NS_LOG_INFO("PAUSE prohibits send at node " << m_node->GetId());
+			if (m_node->GetNodeType() == 0 && m_qcnEnabled) { //nothing to send, possibly due to qcn flow control, if so reschedule sending
+				Time t = Simulator::GetMaximumSimulationTime();
+				for (uint32_t i = 0; i < m_rdmaEQ->GetFlowCount(); i++) {
+					Ptr<RdmaQueuePair> qp = m_rdmaEQ->GetQp(i);
+					if (qp->GetBytesLeft() == 0)
+						continue;
+					t = Min(qp->m_nextAvail, t);
+				}
+				if (m_nextSend.IsExpired() && t < Simulator::GetMaximumSimulationTime() && t > Simulator::Now()) {
+					m_nextSend = Simulator::Schedule(t - Simulator::Now(), &QbbNetDevice::DequeueAndTransmit, this);
+				}
+			}
+		}
+	}
+	return;
+}
+```
+
+```
+ void
+                QbbNetDevice::DequeueAndTransmit(void)
+        {
+                NS_LOG_FUNCTION(this);
+                if (!m_linkUp) return; // if link is down, return
+                if (m_txMachineState == BUSY) return;   // Quit if channel busy
+                Ptr<Packet> p;
+                if (m_node->GetNodeType() == 0){
+                        int qIndex = m_rdmaEQ->GetNextQindex(m_paused);
+                        if (qIndex != -1024){
+                                if (qIndex == -1){ // high prio
+                                        p = m_rdmaEQ->DequeueQindex(qIndex);
+                                        m_traceDequeue(p, 0);
+                                        TransmitStart(p);
+                                        return;
+                                }
+                                // a qp dequeue a packet
+                                Ptr<RdmaQueuePair> lastQp = m_rdmaEQ->GetQp(qIndex);
+                                p = m_rdmaEQ->DequeueQindex(qIndex);
+
+                                // transmit
+                                m_traceQpDequeue(p, lastQp);
+                                TransmitStart(p);
+
+                                // update for the next avail time
+                                m_rdmaPktSent(lastQp, p, m_tInterframeGap);
+                        }else { // no packet to send
+                                NS_LOG_INFO("PAUSE prohibits send at node " << m_node->GetId());
+                                Time t = Simulator::GetMaximumSimulationTime();
+                                for (uint32_t i = 0; i < m_rdmaEQ->GetFlowCount(); i++){
+                                        Ptr<RdmaQueuePair> qp = m_rdmaEQ->GetQp(i);
+                                        if (qp->GetBytesLeft() == 0)
+                                                continue;
+                                        t = Min(qp->m_nextAvail, t);
+                                }
+                                if (m_nextSend.IsExpired() && t < Simulator::GetMaximumSimulationTime() && t > Simulator::Now()){
+                                        m_nextSend = Simulator::Schedule(t - Simulator::Now(), &QbbNetDevice::DequeueAndTransmit, this);
+                                }
+                        }
+                        return;
+                 }else{   //switch, doesn't care about qcn, just send
+                        p = m_queue->DequeueRR(m_paused);               //this is round-robin
+                        if (p != 0){
+                                m_snifferTrace(p);
+                                m_promiscSnifferTrace(p);
+                                Ipv4Header h;
+                                Ptr<Packet> packet = p->Copy();
+                                uint16_t protocol = 0;
+                                ProcessHeader(packet, protocol);
+                                packet->RemoveHeader(h);
+                                FlowIdTag t;
+                                uint32_t qIndex = m_queue->GetLastQueue();
+                                if (qIndex == 0){//this is a pause or cnp, send it immediately!
+                                        m_node->SwitchNotifyDequeue(m_ifIndex, qIndex, p);
+                                        p->RemovePacketTag(t);
+                                }else{
+                                        m_node->SwitchNotifyDequeue(m_ifIndex, qIndex, p);
+                                        p->RemovePacketTag(t);
+                                }
+                                m_traceDequeue(p, qIndex);
+                                TransmitStart(p);
+                                return;
+                        }else{ //No queue can deliver any packet
+                                NS_LOG_INFO("PAUSE prohibits send at node " << m_node->GetId());
+                                if (m_node->GetNodeType() == 0 && m_qcnEnabled){ //nothing to send, possibly due to qcn flow control, if so reschedule sending
+                                        Time t = Simulator::GetMaximumSimulationTime();
+                                        for (uint32_t i = 0; i < m_rdmaEQ->GetFlowCount(); i++){
+                                                Ptr<RdmaQueuePair> qp = m_rdmaEQ->GetQp(i);
+                                                if (qp->GetBytesLeft() == 0)
+                                                        continue;
+                                                t = Min(qp->m_nextAvail, t);
+                                        }
+                                        if (m_nextSend.IsExpired() && t < Simulator::GetMaximumSimulationTime() && t > Simulator::Now()){
+                                                m_nextSend = Simulator::Schedule(t - Simulator::Now(), &QbbNetDevice::DequeueAndTransmit, this);
+                                        }
+                                }
+                        }
+                }
+                return;
+        }
+```

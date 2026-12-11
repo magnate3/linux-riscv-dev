@@ -255,6 +255,12 @@ python3 run_cachegen.py \
 ```
 docker run -it --rm --net=host    --gpus=all     -e UID=root    --ipc host --shm-size="32g" --privileged   -u 0 -d  -p 8000:8000 -v /pytorch/models/:/models -v /pytorch:/workspace --shm-size=4g  --name  cachegen    --entrypoint "/bin/bash"  vllm-openai:latest 
 ```
+]
+
+```
+python3 -c "import vllm; print(vllm.__version__)"
+0.6.1.dev238+ge2c6e0a82
+```
 
 
 ```

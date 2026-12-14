@@ -12,7 +12,12 @@ Python 3.10.12
 python -c "import torch; print(f'PyTorch: {torch.__version__}, CUDA: {torch.version.cuda}, ABI: {torch._C._GLIBCXX_USE_CXX11_ABI}')"
 PyTorch: 2.4.0a0+3bcc3cddb5.nv24.07, CUDA: 12.5, ABI: True
 ```
+安装步骤   
 
+安装依赖（vllm单独安装） -->   vllm单独安装 --> retroinfer安装 --> flashinfer处理
+
+
++ 安装依赖（vllm单独安装）
 
 ```
 python -c "import torch; print(f'torch=={torch.__version__}')" > /tmp/constraints.txt
@@ -26,7 +31,7 @@ pip install -c /tmp/constraints.txt \
 
 ```
 
-跳过 torch 版本锁安装 vllm==0.6.3.post1 及其运行依赖
+安装 vllm==0.6.3.post1 及其运行依赖
 ```
  
 pip install vllm==0.6.3.post1 --no-deps
@@ -49,7 +54,7 @@ pip install -c /tmp/constraints.txt flashinfer-python -i https://tsinghua.edu.cn
 
 ```
 
-+ retroinfer
++ retroinfer install
 
 ```
  python -c "import torch; print('CUDA available:', torch.cuda.is_available(), '| Device:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'None')"
@@ -70,6 +75,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0" pip install -e . --no-build-isolation
 
 
 + Mistral-7B-v0___1.json
+
 由于 Mistral-7B-v0.1 和 Llama-3.1-8B-Instruct 的注意力架构完全相同（都是 32 层、32 个 Q 头、8 个 KV 头、head_dim=128），只需直接复制 Llama-3.1-8B-Instruct.json 为 Mistral-7B-v0___1.json
 
 ```
@@ -159,6 +165,7 @@ EOF
 ```
 
 llama.py处理2：     
+
  Chunk the MLP computation during Prefill (Guaranteed to fit in 24 GB VRAM)
 
 Because MLP is strictly token-independent, slicing mlp() into 16k-token chunks cuts peak activation memory by 8× (from ~7 GB down to <0.9 GB) with zero accuracy difference:
@@ -200,7 +207,26 @@ EOF
 
 ```
 
-## test
+## test 128k 数据 simple_test_data.json（Mistral-7B-v0不支持128K）
+
+```
+cd /workspace/RetrievalAttention
+
+# 1. 测试 RetroInfer 在 130k 长度下的解码吞吐）
+python3 -u simple_test.py \
+  --batch_size 1 \
+  --attn_type RetroInfer \
+  --data_path simple_test_data.json \
+  --model_name /workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1
+
+# 2. 对比 Full_Flash_Attn 在同样 130k 长度下的解码吞吐
+python3 -u simple_test.py \
+  --batch_size 1 \
+  --attn_type Full_Flash_Attn \
+  --data_path simple_test_data.json \
+  --model_name /workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1
+
+```
 
 ```
 python3 -u simple_test.py --batch_size 1
@@ -243,6 +269,207 @@ Answer: ['rooafc', 'rskxnt', 'vgeqxz']
           
 
 
++ 分析
+
+```
+python3 -u simple_test.py \
+  --batch_size 1 \
+  --attn_type RetroInfer \
+  --data_path simple_test_data.json \
+  --model_name /workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1
+Namespace(batch_size=1, prefill_bsz=1, gen_len=100, do_sample=False, prefill_method='full', data_path='simple_test_data.json', device='cuda:0', dtype='bf16', model_name='/workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1', attn_type='RetroInfer', retrieval_budget=0.018, estimation_budget=0.232, cache_ratio=0.5, use_cuda_graph=False, no_offload=None)
+Loading test data from /workspace/RetrievalAttention/simple_test_data.json
+Input length: 130927, Gen length: 100
+{'static_pattern_start': 4, 'static_pattern_end': 64, 'core': 30, 'n_centroids': 8176, 'n_segment': 16, 'pages_per_cluster': 2, 'retrieval_budget': 0.018, 'estimation_budget': 0.232, 'cache_ratio': 0.5, 'buffer_cluster_num': -1, 'use_cuda_graph': False, 'no_offload': None}
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+Loading checkpoint shards: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 2/2 [00:00<00:00, 13.51it/s]
+Initializing KV cache ...
+KV offloading: True
+Initial n_centroids: 8176, nprobe: 147, es_cluster_num: 1897
+GPU memory limited: cache size reduced from 8176 to 7299 pages.
+Cache pages: 7299, Buffer pages: 1176
+Allocate buffers before prefilling: False
+Start prefilling ...
+Prefilling latency: 106.0034 s
+Start decoding ...
+Decoding latency: 2.6648 s (26.92 ms/step), Throughput: 37.15 tokens/s
+End2End Latency: 108.6683 s
+
+Answer: ['rooafc', 'rskxnt', 'vgeqxz']
+["..'.'.....'.'.'.'.'.'.'....'.'.'....'....'...........'.......'...'..................,...........,..."]
+```
+
+
+Full_Flash_Attn内存不够
+```
+ python3 -u simple_test.py \
+  --batch_size 1 \
+  --attn_type Full_Flash_Attn \
+  --data_path simple_test_data.json \
+  --model_name /workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1
+Namespace(batch_size=1, prefill_bsz=1, gen_len=100, do_sample=False, prefill_method='full', data_path='simple_test_data.json', device='cuda:0', dtype='bf16', model_name='/workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1', attn_type='Full_Flash_Attn', retrieval_budget=0.018, estimation_budget=0.232, cache_ratio=0.5, use_cuda_graph=False, no_offload=None)
+Loading test data from /workspace/RetrievalAttention/simple_test_data.json
+Input length: 130927, Gen length: 100
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+Loading checkpoint shards: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 2/2 [00:00<00:00, 13.60it/s]
+Initializing KV cache ...
+Start prefilling ...
+Traceback (most recent call last):
+  File "/workspace/RetrievalAttention/simple_test.py", line 87, in <module>
+    out = llm.generate(
+  File "/workspace/RetrievalAttention/model_hub/LLM.py", line 262, in generate
+    outputs = self.inference(
+  File "/workspace/RetrievalAttention/model_hub/LLM.py", line 180, in inference
+    self.move()
+  File "/workspace/RetrievalAttention/model_hub/llama.py", line 226, in move
+    self.kv_cache.move_gpu()
+  File "/workspace/RetrievalAttention/cache_hub/flash_attn_cache.py", line 83, in move_gpu
+    self.key_cache[ldx] = self.key_cache[ldx].to(self.layer_mapping[str(ldx)])
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 256.00 MiB. GPU 0 has a total capacity of 23.55 GiB of which 98.62 MiB is free. Process 398354 has 23.38 GiB memory in use. Of the allocated memory 22.56 GiB is allocated by PyTorch, and 503.76 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)
+```
+
+
+• Full_Flash_Attn 会因完整 KV Cache 占满 24GB 显存而直接 OOM 报错；    
+• **RetroInfer 会自动开启 KV offloading: True**，把冷簇放在 CPU 内存中顺利完成推理。    
+
+
+## 64k（Mistral-7B-v0.1不支持）
+
+Mistral-7B-v0.1 不支持 64K 语义理解（它的 max_position_embeddings 为 32768，且预训练基于 4096 滑动窗口），直接输入 64K 文本会导致注意力崩溃、输出重复符号。
+但如果你是为了在 Mistral-7B-v0.1 上测试 RetroInfer 相比 Full_Flash_Attn 的 64K 显存节省与解码吞吐优势，模型结构本身完全可以跑通 64K 前向推理。
+
+
+生成 64K 测试数据 (simple_test_data_64k.json)
+```
+cd /workspace/RetrievalAttention
+python3 - << 'EOF'
+import json
+from model_hub import load_tokenizer
+
+model_path = "/workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1"
+tokenizer = load_tokenizer(model_path)
+
+with open("simple_test_data.json", "r") as f:
+    data = json.load(f)
+
+item = data[0] if isinstance(data, list) else data
+prompt_key = "prompt" if "prompt" in item else ("input" if "input" in item else list(item.keys())[0])
+text = item[prompt_key]
+
+# 保留开头任务描述 + 连续截取末尾约 155,000 字符（约 64,000 tokens）
+header = text[:150]
+tail_body = text[-155000:]
+text_64k = header + " " + tail_body
+
+tokens = tokenizer.encode(text_64k)
+print(f"Generated prompt token length: {len(tokens)}")
+
+if isinstance(data, list):
+    data[0][prompt_key] = text_64k
+else:
+    data[prompt_key] = text_64k
+
+with open("simple_test_data_64k.json", "w") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+print("Saved simple_test_data_64k.json successfully!")
+EOF
+
+```
+
+```
+root@ubuntu:/workspace/RetrievalAttention# python3 -u simple_test.py \
+  --batch_size 1 \
+  --attn_type RetroInfer \
+  --data_path simple_test_data_64k.json \
+  --model_name /workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1
+Namespace(batch_size=1, prefill_bsz=1, gen_len=100, do_sample=False, prefill_method='full', data_path='simple_test_data_64k.json', device='cuda:0', dtype='bf16', model_name='/workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1', attn_type='RetroInfer', retrieval_budget=0.018, estimation_budget=0.232, cache_ratio=0.5, use_cuda_graph=False, no_offload=None)
+Loading test data from /workspace/RetrievalAttention/simple_test_data_64k.json
+Input length: 64338, Gen length: 100
+{'static_pattern_start': 4, 'static_pattern_end': 64, 'core': 30, 'n_centroids': 4024, 'n_segment': 8, 'pages_per_cluster': 2, 'retrieval_budget': 0.018, 'estimation_budget': 0.232, 'cache_ratio': 0.5, 'buffer_cluster_num': -1, 'use_cuda_graph': False, 'no_offload': None}
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+Loading checkpoint shards: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 2/2 [00:00<00:00, 12.96it/s]
+Initializing KV cache ...
+KV offloading: False
+Initial n_centroids: 4024, nprobe: 72, es_cluster_num: 934
+Cache pages: 0, Buffer pages: 576
+Allocate buffers before prefilling: False
+Start prefilling ...
+Prefilling latency: 33.3596 s
+Start decoding ...
+Decoding latency: 2.4439 s (24.69 ms/step), Throughput: 40.51 tokens/s
+End2End Latency: 35.8034 s
+
+Answer: ['rooafc', 'rskxnt', 'vgeqxz']
+[',’’,,,’,’’,’Æ’Æ’,’,’,,’,,’0,,,,,,,,,,,,’Æ,,,,,,,,,,,,,,,,,,,,,,,Æ,,,,,,,,,Æ,Æ,,Æ,,,,,,,,,,,,,,,,,,,,']
+```
+
+
+```
+root@ubuntu:/workspace/RetrievalAttention# python3 -u simple_test.py \
+  --batch_size 1 \
+  --attn_type Full_Flash_Attn \
+  --data_path simple_test_data_64k.json \
+  --model_name /workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1
+Namespace(batch_size=1, prefill_bsz=1, gen_len=100, do_sample=False, prefill_method='full', data_path='simple_test_data_64k.json', device='cuda:0', dtype='bf16', model_name='/workspace/models/Mistral-7B-v0.1/AI-ModelScope/Mistral-7B-v0___1', attn_type='Full_Flash_Attn', retrieval_budget=0.018, estimation_budget=0.232, cache_ratio=0.5, use_cuda_graph=False, no_offload=None)
+Loading test data from /workspace/RetrievalAttention/simple_test_data_64k.json
+Input length: 64338, Gen length: 100
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+You are using a model of type mistral to instantiate a model of type llama. This is not supported for all configurations of models and can yield errors.
+Loading checkpoint shards: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 2/2 [00:00<00:00, 13.47it/s]
+Initializing KV cache ...
+Start prefilling ...
+Prefilling latency: 32.8268 s
+Start decoding ...
+Decoding latency: 3.2151 s (32.48 ms/step), Throughput: 30.79 tokens/s
+End2End Latency: 36.0419 s
+
+Answer: ['rooafc', 'rskxnt', 'vgeqxz']
+[',,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,']
+```
+
+
+![images](perf1.png)
+
+
+RetrievalAttention（及其系统实现 RetroInfer）之所以快，核心在于它打破了长上下文解码（Decoding）阶段“显存带宽受限（Memory-Bandwidth Bound）”的瓶颈，通过仅检索约 1%–3% 最相关的 KV Cache 参与计算，将注意力计算和访存量降低了数十倍。
+具体来说，它的加速源于算法设计与异构系统优化的四个关键机制：       
+
+1. 抓住了长上下文解码的本质瓶颈：访存而非算力       
+
+• 传统全量注意力（Full FlashAttention）的痛点：在自回归解码阶段，每生成 1 个新 token，GPU 必须把过去几十万个 token 的完整 KV Cache 从显存（HBM）全部读进片上缓存（SRAM）做一次矩阵乘法。计算量其实很小，90% 以上的时间都浪费在搬运海量 KV 数据上。       
+• 注意力天然的动态稀疏性：在长文本中，当前 query 真正关注的往往只是极少数关键 token（例如大海捞针里的核心片段或上下文转折点），其余 95% 以上的 token 注意力权重接近于 0，读了也是白读。       
+
+2. 面向分布偏移的向量检索（Attention-aware Vector Search）   
+
+普通的近似最近邻搜索（ANNS，如 HNSW/IVF）直接套用在 KV Cache 上会失效，因为 Query 向量和 Key 向量在空间分布上存在严重的“分布偏移（Out-of-Distribution）”，直接用内积建索引会导致召回率暴跌、模型生成乱码。        
+• 解决方案：RetrievalAttention 针对注意力分布特性构建了基于聚类（Centroids / IVF）的专属向量索引，并在检索时引入了注意力感知的边界估计（Estimation Budget），保证只读取 1.8% 左右的 KV 簇就能逼近 100% 全量注意力的精度。   
+
+3. GPU-CPU 异构协同与局部性缓存（WaveBuffer & KV Offloading）    
+
+为了在有限显存（如单张 24GB 显卡）下跑起超长上下文或大 Batch Size，RetroInfer 设计了一套高度优化的异构内存调度机制：    
+• 冷热分离存储：只把高频访问的“热 KV 簇”和索引质心留在高速 GPU 显存中，而把占体积 90% 以上的“冷 KV 数据”卸载到容量大、成本低的 CPU 内存中。     
+• 利用生成局部性减少 PCIe 传输：相邻生成的 token 往往会连续关注同一批上下文片段。系统在 GPU 显存中维护了 WaveBuffer 缓存池，命中缓存的 KV 簇无需重复走 PCIe 总线从 CPU 拷贝，大幅降低了跨设备通信延迟。    
+
+4. 极致的底层算子融合与多线程并行    
+
+• CPU 多线程并行检索：利用服务器多核 CPU（你刚才日志里看到的 core: 30）并行执行簇筛选和缺失 KV 页的拷贝准备，与 GPU 计算形成流水线重叠（Overlap）。    
+• 定制 CUDA 融合算子：在 GPU 端通过定制的 attention.cu 和 wave_buffer_gpu.cu 算子，直接对分散在缓存页中的非连续 KV 块进行融合注意力计算，避免了传统方法中先 gather 拼接张量再计算的额外显存读写开销。    
+
+
+### 如何解决 Q-K 分布偏移
+
+
+RetrievalAttention 解决 Q-K 分布偏移（Out-of-Distribution, OOD）的核心在于：放弃直接在 Key 向量空间上建传统近邻图（如 HNSW），转而采用「注意力感知聚类（IVF 质心索引） + 静态模式固定保留（Static Pattern） + 精确边界估计（Estimation Budget）」的组合机制，确保在存在严重分布偏移时仍能无损召回高注意力权重 Token。
+
+/workspace/RetrievalAttention/cache_hub/retroinfer_cache.py   
+
+• Prefill 结尾建索引：调用底层的并行 K-Means 算子对新生成的 Key 向量进行分段聚类，生成 centroids（常驻 GPU）和分簇重排后的 KV pages（常驻 GPU 缓存或卸载至 CPU 内存）。
+
+
+• Decode 每步检索：先用 GPU 计算 q @ centroids.T 得到所有簇的得分分布，再通过多线程检索器结合 static_pattern 和双预算阈值选出目标簇索引，送入 WaveBufferGPU 完成稀疏注意力计算。
 
 
 

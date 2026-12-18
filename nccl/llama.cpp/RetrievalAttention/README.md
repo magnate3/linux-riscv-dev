@@ -31,11 +31,13 @@ pip install -c /tmp/constraints.txt \
 
 ```
 
-安装 vllm==0.6.3.post1 及其运行依赖
+安装 vllm==0.6.3.post1 
 ```
  
 pip install vllm==0.6.3.post1 --no-deps
-
+```
+安装 vllm==0.6.3.post1 其运行依赖(可以跳过)
+```
  
 pip install -c /tmp/constraints.txt \
   ray out-lines==0.0.46 xformers==0.0.27.post2 \
@@ -47,7 +49,7 @@ pip install -c /tmp/constraints.txt \
 ```
  
  
- 
++ 不需要安装flashinfer    
 ```
  python -c "import torch; print(f'torch=={torch.__version__}')" > /tmp/constraints.txt
 pip install -c /tmp/constraints.txt flashinfer-python -i https://tsinghua.edu.cn --trusted-host pypi.tuna.tsinghua.edu.cn
